@@ -7,18 +7,15 @@ Target: fork of [OWASP Juice Shop](https://github.com/juice-shop/juice-shop), an
 
 | Scanner | Total findings | Triaged | True positive | False positive / accepted |
 |---|---|---|---|---|
-| Semgrep (SAST) | | | | |
-| gitleaks (secrets) | | | | |
-| Trivy (SCA) | | | | |
+| Semgrep (SAST) | 37 | 1 | 1 | 0 |
+| gitleaks (secrets) | 223 | 1 | 0 | 1 |
+| Trivy (SCA) | 54 | 1 | 1 | 0 |
 
 ## Triaged findings
 
-<!-- Copy this block for each finding. Aim for 10-15, mixing all three scanners
-     and including at least 3 false positives. -->
+### F-00: <short title, e.g. "SQL injection in login route">
 
-### F-01: <short title, e.g. "SQL injection in login route">
-
-- **Scanner / rule:** Semgrep `<rule id>`
+- **Scanner / rule:** Scanner `<rule id>`
 - **Location:** `routes/login.ts:34`
 - **Severity (scanner):** High
 - **Verdict:** True positive | False positive | Accepted risk
@@ -26,8 +23,48 @@ Target: fork of [OWASP Juice Shop](https://github.com/juice-shop/juice-shop), an
 - **Impact:** What an attacker could do if this is real.
 - **Remediation:** The specific code change (e.g. "use a parameterized query instead of string concatenation"), with a snippet if short.
 
+### F-01: Generic API key in historical .travis.yml
+- Scanner / rule: gitleaks generic-api-key
+- Location: .travis.yml:8 @ commit 8a47427 (file since deleted)
+- Severity (scanner): Warning
+- Verdict: False positive
+- Evidence: Value is a Travis CI secure entry, encrypted with Travis's repo-specific public key and only decryptable by Travis. The file was removed when the project left Travis CI.
+- Impact: None. The ciphertext can't be used to authenticate.
+- Remediation: None needed. Dismiss as "False positive" in GitHub with a short note. General lesson: a real secret found in history must be rotated, not just deleted.
+
+### F-02: Code injection via marsdb $where (GHSA-5mrr-rgp6-x4gr)
+- Scanner / rule: Trivy GHSA-5mrr-rgp6-x4gr
+- Location: dependency marsdb@0.6.11; reachable from routes/chat.ts:150:   return await db.reviewsCollection.find({ $where: 'this.product == ' + productId }) as Review[]
+routes/showProductReviews.ts:36:   db.reviewsCollection.find({ $where: 'this.product == ' + id }).then((reviews: Review[]) => {
+routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === '${id}'` }).then((order: any) => {
+- Severity (scanner): Critical
+- Verdict: True positive, reachable
+- Evidence: marsdb runs $where strings through JavaScript's Function constructor. 
+     + chat.ts:150, not exploitable, mitigated by Number(id) in line 149
+     + trackOrder.ts:18, req.params.id is only truncated to 60 characters (when the reflected-XSS challenge is enabled, the default) and then placed inside quotes in the $where string. A payload like ' || true || ' breaks out of the quotes. chat.ts:150 is mitigated by Number(id). 
+     + showProductReviews.ts:36, req.params.id is only truncated to 40 characters (when the NoSQL challenge is enabled, the default) and concatenated unquoted into $where, so input runs directly as JavaScript. The route's timing check (>2 s) shows the intended exploit is denial of service.
+- Impact: 
+     + Remote code execution / NoSQL injection: read or alter data, potentially take over the server. trackOrder.ts -> Any visitor can read every customer's order data, and run arbitrary JavaScript inside the query engine (60-character limit).
+     + Denial of service: Because Node is single-threaded, one request can block the server for all users. showProductReviews.ts -> Any visitor can send a short loop and overload the server (40 character limit)
+- Remediation: (1) Replace $where with an equality query, find({ orderId: String(id) }), so input is compared as a value and never executed. (2) Always apply the allowlist regex, not just when the challenge is off. (3) Long term, replace marsdb; it has no patched version.
+- Reachable sinks: showProductReviews.ts:36 and trackOrder.ts:18 (with challenge enabled, enabled by default). chat.ts:150 is mitigated: input is converted with Number() before concatenation.
+
+### F-03:
+- F-03: Server-side template injection → RCE via eval() on username
+- Scanner / rule: Semgrep javascript.lang.security.audit.code-string-concat
+- Location: routes/userProfile.ts:65
+- Severity (scanner): Error (highest)
+- Verdict: True positive. Exploitable in the default configuration.
+- Evidence: username comes from the user's saved profile (user.username). If it contains #{...}, the inner text is extracted with substring(2, length - 1) and passed to eval(). The ESLint no-eval rule is deliberately disabled on that line. The result is then put into the page's HTML without escaping.
+- Impact: Stored RCE on the server (any authenticated user can run arbitrary JavaScript as the app process), plus stored XSS against anyone who views the profile.
+- Remediation: Remove eval, and never execute user-supplied text. HTML-escape the username before putting it in the template (or use a template engine that escapes by default). In CI, block eval and require security review for any eslint-disable on security rules.
+
+
 ## What I learned
 
 - Where the scanners overlapped or disagreed
+     + Each scanner looks at a different layer, so they complemented more than they overlaped. Ex: Trivy flagged marsdb, but didn't check if Juice Shop used the exploitable part. Semgrep did not catch the dangerous code, so it still had to be researched. Each scanner used it's own severity scale: Trivy: Critical, Semgrep: Error, gitleaks: Warning. You can't sort 314 alerts across three tools by severity and trust the order.
 - Most common causes of false positives
+     + Most noice came from gitleaks "generic-api-key", producing most alerts, mostly from test data, translations and encrypted CI values.
 - What I'd tune in the pipeline next (rule exclusions, severity thresholds, failing the build on High)
+     + Tune gitleaks with an allowlist, fail the build on new High/Critical findings only, and check whether a Semgrep rule for $where concatenation would catch the gap Trivy exposed.

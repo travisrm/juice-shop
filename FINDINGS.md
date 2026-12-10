@@ -15,13 +15,13 @@ Target: fork of [OWASP Juice Shop](https://github.com/juice-shop/juice-shop), an
 
 ### F-00: <short title, e.g. "SQL injection in login route">
 
-- **Scanner / rule:** Scanner `<rule id>`
-- **Location:** `routes/login.ts:34`
-- **Severity (scanner):** High
-- **Verdict:** True positive | False positive | Accepted risk
-- **Evidence:** What in the code proves the verdict. Does user input actually reach this line? Is it sanitized first?
-- **Impact:** What an attacker could do if this is real.
-- **Remediation:** The specific code change (e.g. "use a parameterized query instead of string concatenation"), with a snippet if short.
+- Scanner / rule: Scanner `<rule id>`
+- Location: `routes/login.ts:34`
+- Severity (scanner): High
+- Verdict: True positive | False positive | Accepted risk
+- Evidence: What in the code proves the verdict. Does user input actually reach this line? Is it sanitized first?
+- Impact: What an attacker could do if this is real.
+- Remediation: The specific code change (e.g. "use a parameterized query instead of string concatenation"), with a snippet if short.
 
 ### F-01: Generic API key in historical .travis.yml
 - Scanner / rule: gitleaks generic-api-key
@@ -40,17 +40,16 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 - Severity (scanner): Critical
 - Verdict: True positive, reachable
 - Evidence: marsdb runs $where strings through JavaScript's Function constructor. 
-     + chat.ts:150, not exploitable, mitigated by Number(id) in line 149
-     + trackOrder.ts:18, req.params.id is only truncated to 60 characters (when the reflected-XSS challenge is enabled, the default) and then placed inside quotes in the $where string. A payload like ' || true || ' breaks out of the quotes. chat.ts:150 is mitigated by Number(id). 
-     + showProductReviews.ts:36, req.params.id is only truncated to 40 characters (when the NoSQL challenge is enabled, the default) and concatenated unquoted into $where, so input runs directly as JavaScript. The route's timing check (>2 s) shows the intended exploit is denial of service.
+  + chat.ts:150, not exploitable, mitigated by Number(id) in line 149
+  + trackOrder.ts:18, req.params.id is only truncated to 60 characters (when the reflected-XSS challenge is enabled, the default) and then placed inside quotes in the $where string. A payload like ' || true || ' breaks out of the quotes. chat.ts:150 is mitigated by Number(id). 
+  + showProductReviews.ts:36, req.params.id is only truncated to 40 characters (when the NoSQL challenge is enabled, the default) and concatenated unquoted into $where, so input runs directly as JavaScript. The route's timing check (>2 s) shows the intended exploit is denial of service.
 - Impact: 
-     + Remote code execution / NoSQL injection: read or alter data, potentially take over the server. trackOrder.ts -> Any visitor can read every customer's order data, and run arbitrary JavaScript inside the query engine (60-character limit).
-     + Denial of service: Because Node is single-threaded, one request can block the server for all users. showProductReviews.ts -> Any visitor can send a short loop and overload the server (40 character limit)
+  + Remote code execution / NoSQL injection: read or alter data, potentially take over the server. trackOrder.ts -> Any visitor can read every customer's order data, and run arbitrary JavaScript inside the query engine (60-character limit).
+  + Denial of service: Because Node is single-threaded, one request can block the server for all users. showProductReviews.ts -> Any visitor can send a short loop and overload the server (40 character limit)
 - Remediation: (1) Replace $where with an equality query, find({ orderId: String(id) }), so input is compared as a value and never executed. (2) Always apply the allowlist regex, not just when the challenge is off. (3) Long term, replace marsdb; it has no patched version.
 - Reachable sinks: showProductReviews.ts:36 and trackOrder.ts:18 (with challenge enabled, enabled by default). chat.ts:150 is mitigated: input is converted with Number() before concatenation.
 
-### F-03:
-- F-03: Server-side template injection → RCE via eval() on username
+### F-03: Server-side template injection → RCE via eval() on username
 - Scanner / rule: Semgrep javascript.lang.security.audit.code-string-concat
 - Location: routes/userProfile.ts:65
 - Severity (scanner): Error (highest)
@@ -59,6 +58,32 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 - Impact: Stored RCE on the server (any authenticated user can run arbitrary JavaScript as the app process), plus stored XSS against anyone who views the profile.
 - Remediation: Remove eval, and never execute user-supplied text. HTML-escape the username before putting it in the template (or use a template engine that escapes by default). In CI, block eval and require security review for any eslint-disable on security rules.
 
+### F-04: Internet-facing load balancer serves plain HTTP with no redirect to HTTPS
+- Scanner / rule: Semgrep terraform.aws.security.insecure-load-balancer-tls-version.insecure-load-balancer-tls-version
+- Location: terraform/networking.tf:160, infrastructure/terraform/networking.tf :160, data/static/codefixes/iacLeakedKeyChallenge_3_correct.tf :159 (duplicate files)
+- Severity (scanner): Warning
+- Verdict: True positive. The configuration is insecure as written.
+- Context: Part of Juice Shop's intentionally vulnerable "Misplaced IaC Files" and "Vulnerable Infrastructure" challenges, which are not deployed by default. Nothing in the actual website runs the Terraform. In a real deployment, this would expose all HTTP traffic to interception.
+- Evidence:
+  + 'aws_lb_listener "http"' (line 160): listens on port 80 with 'protocol = "HTTP"' and default_action 'type = "forward"', so plaintext traffic is passed to the app instead of redirected.
+  + 'aws_lb "juice_shop"' (line 124): 'internal = false', internet-facing.
+  + Security group ingress (line 72): port 80 open to 0.0.0.0/0 (any IPv4 address).
+  + 'aws_lb_listener "https"' (line 187) already uses 'ELBSecurityPolicy-TLS13-1-2-2021-06', so the TLS version in Semgrep's message is not the issue. The issue is that port 80 never sends users to it.
+- Deployment: Terraform file is never called and the live website is not verifiable. In a real environment I would confirm with curl -I (expect 301) and aws elbv2 describe-listeners
+- Impact: A malicious actor on the network path (public wifi, ISP) could read or modify data sent via HTTP, performing a man-in-the-middle attack. They could steal login credentials, session tokens, personal data in requests. Current real world risk is low as this terraform file is not deployed, but someone could deploy this later as infrastructure code gets copied and reused.
+- Remediation: For best practice we should change the default action type to "redirect"  and redirect to port 443, HTTPS and status_code="HTTP_301" per the lb_listener terraform documentation. Lower urgency due to not being an actively exploitable vulnerability.
+- OWASP: A02: Security Misconfiguration + A04: Cryptographic Failures
+
+### F-05: Hardcoded TLS private key in Terraform
+- Scanner / rule: Manual review (found while triaging F-04). gitleaks: flagged
+- Location: `infrastructure/terraform/networking.tf:168` and `terraform/networking.tf:168` (identical files), plus display-only variants in `data/static/codefixes/iacLeakedKeyChallenge_*.tf`
+- Severity (assessed): High
+- Verdict: True positive. The private key is committed to the repo in plaintext.
+- Context: Intentionally planted for Juice Shop's "Login Cloud Admin" challenge (commit `e434ba50`, "based on RSA key leak"); the line is tagged `vuln-code-snippet vuln-line iacLeakedKeyChallenge`. The Terraform is not deployed by default (see F-04).
+- Evidence: `aws_iam_server_certificate "juice_shop_tls"` sets `private_key` to an inline `-----BEGIN RSA PRIVATE KEY-----` string instead of loading it from a secret store. This is the certificate the HTTPS listener in F-04 uses.
+- Impact: Anyone with read access to the repo, or to any clone or fork of it, has the server's private key. They could impersonate the site to users and intercept HTTPS traffic. Deleting the line doesn't help; the key stays in git history.
+- Remediation: Treat the key as compromised: revoke the certificate and issue a new key pair. Remove the key from code and load it from a secret store (e.g., AWS Secrets Manager), or use an AWS Certificate Manager (ACM) certificate so no private key is handled in code. Add a pre-commit secret scan to block private keys.
+- OWASP: A04 Cryptographic Failures
 
 ## What I learned
 

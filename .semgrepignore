@@ -1,2 +1,4 @@
 # Training game snippets: displayed, never executed
 data/static/codefixes/
+# Test code and fixtures (Semgrep's default ignore was replaced by this file)
+test/

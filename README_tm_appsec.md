@@ -39,12 +39,12 @@ Workflow: [`.github/workflows/security-scan.yml`](.github/workflows/security-sca
 
 | Scanner | Alerts (initial run) | Alerts (after tuning) |
 |---|---|---|
-| Semgrep | [37] | [X] |
-| gitleaks | [223] | [X] |
-| Trivy | [54] | [X] |
-| **Total** | **314** | **[X]** |
+| Semgrep | [37] | [27] |
+| gitleaks | [223] | [53] |
+| Trivy | [69] | [69] |
+| **Total** | **[329]** | **[149]** | [-55%] |
 
-Tuning: [one line, e.g. "Allowlisted test fixtures, translation files and static challenge data in `.gitleaks.toml` after sampling confirmed they contained no real secrets."]
+Tuning: Reduced open alerts from 329 to 149 (−55%). Excluded test/ and data/static/codefixes/ after sampling confirmed demo credentials and never-executed training snippets, and suppressed one confirmed false positive (F-01) by fingerprint. Infrastructure code stayed in scope since it contained two real findings (F-04, F-05).
 
 ## Highlighted findings
 

@@ -86,10 +86,13 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 - OWASP: A04 Cryptographic Failures
 
 ## What I learned
-
 - Where the scanners overlapped or disagreed
-     + Each scanner looks at a different layer, so they complemented more than they overlaped. Ex: Trivy flagged marsdb, but didn't check if Juice Shop used the exploitable part. Semgrep did not catch the dangerous code, so it still had to be researched. Each scanner used it's own severity scale: Trivy: Critical, Semgrep: Error, gitleaks: Warning. You can't sort 314 alerts across three tools by severity and trust the order.
+  + Each scanner looks at a different layer, so they complemented more than they overlaped. Ex: Trivy flagged marsdb, but didn't check if Juice Shop used the exploitable part. Semgrep did not catch the dangerous code, so it still had to be researched. Each scanner used it's own severity scale: Trivy: Critical, Semgrep: Error, gitleaks: Warning. You can't sort 314 alerts across three tools by severity and trust the order.
 - Most common causes of false positives
-     + Most noice came from gitleaks "generic-api-key", producing most alerts, mostly from test data, translations and encrypted CI values.
+  + Most noice came from gitleaks "generic-api-key", producing most alerts, mostly from test data, translations and encrypted CI values.
 - What I'd tune in the pipeline next (rule exclusions, severity thresholds, failing the build on High)
-     + Tune gitleaks with an allowlist, fail the build on new High/Critical findings only, and check whether a Semgrep rule for $where concatenation would catch the gap Trivy exposed.
+  + Tune gitleaks with an allowlist, fail the build on new High/Critical findings only, and check whether a Semgrep rule for $where concatenation would catch the gap Trivy exposed.
+- What I did tune in the pipeline
+  + Measure before excluding anything: my guess that translation files were noisy was wrong (0 alerts), while test/ held 76% of secret alerts.
+  + A custom .semgrepignore replaces Semgrep's defaults, so my first tuning change added two alerts until I re-excluded test/.
+  + Trivy's 69 alerts can't be reduced by excluding folders; they're real packages. Grouping them by package is a ticketing problem (Stage 2).

@@ -4,17 +4,19 @@ Pipeline: `.github/workflows/security-scan.yml` (Semgrep SAST, gitleaks secret s
 Target: fork of [OWASP Juice Shop](https://github.com/juice-shop/juice-shop), an intentionally vulnerable web app
 
 ## Summary
+Counts are open alerts before → after tuning. Triage covers findings examined in depth.
 
-| Scanner | Total findings | Triaged | True positive | False positive / accepted |
+| Source | Alerts (before → after) | Triaged | True positive | False positive |
 |---|---|---|---|---|
-| Semgrep (SAST) | 37 | 1 | 1 | 0 |
-| gitleaks (secrets) | 223 | 1 | 0 | 1 |
-| Trivy (SCA) | 54 | 1 | 1 | 0 |
+| Semgrep (SAST) | 37 → 27 | 2 | 2 (F-03, F-04) | 0 |
+| gitleaks (secrets) | 223 → 53 | 1 | 0 | 1 (F-01) |
+| Trivy (SCA) | 69 → 69 | 1 | 1 (F-02) | 0 |
+| Manual review | — | 1 | 1 (F-05) | 0 |
+| **Total** | **329 → 149** | **5** | **4** | **1** |
 
 ## Triaged findings
 
 ### F-00: <short title, e.g. "SQL injection in login route">
-
 - Scanner / rule: Scanner `<rule id>`
 - Location: `routes/login.ts:34`
 - Severity (scanner): High
@@ -40,12 +42,12 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 - Severity (scanner): Critical
 - Verdict: True positive, reachable
 - Evidence: marsdb runs $where strings through JavaScript's Function constructor. 
-  + chat.ts:150, not exploitable, mitigated by Number(id) in line 149
-  + trackOrder.ts:18, req.params.id is only truncated to 60 characters (when the reflected-XSS challenge is enabled, the default) and then placed inside quotes in the $where string. A payload like ' || true || ' breaks out of the quotes. chat.ts:150 is mitigated by Number(id). 
-  + showProductReviews.ts:36, req.params.id is only truncated to 40 characters (when the NoSQL challenge is enabled, the default) and concatenated unquoted into $where, so input runs directly as JavaScript. The route's timing check (>2 s) shows the intended exploit is denial of service.
+   - chat.ts:150, not exploitable, mitigated by Number(id) in line 149
+   - trackOrder.ts:18, req.params.id is only truncated to 60 characters (when the reflected-XSS challenge is enabled, the default) and then placed inside quotes in the $where string. A payload like ' || true || ' breaks out of the quotes. chat.ts:150 is mitigated by Number(id). 
+   - showProductReviews.ts:36, req.params.id is only truncated to 40 characters (when the NoSQL challenge is enabled, the default) and concatenated unquoted into $where, so input runs directly as JavaScript. The route's timing check (>2 s) shows the intended exploit is denial of service.
 - Impact: 
-  + Remote code execution / NoSQL injection: read or alter data, potentially take over the server. trackOrder.ts -> Any visitor can read every customer's order data, and run arbitrary JavaScript inside the query engine (60-character limit).
-  + Denial of service: Because Node is single-threaded, one request can block the server for all users. showProductReviews.ts -> Any visitor can send a short loop and overload the server (40 character limit)
+   - Remote code execution / NoSQL injection: read or alter data, potentially take over the server. trackOrder.ts -> Any visitor can read every customer's order data, and run arbitrary JavaScript inside the query engine (60-character limit).
+   - Denial of service: Because Node is single-threaded, one request can block the server for all users. showProductReviews.ts -> Any visitor can send a short loop and overload the server (40 character limit)
 - Remediation: (1) Replace $where with an equality query, find({ orderId: String(id) }), so input is compared as a value and never executed. (2) Always apply the allowlist regex, not just when the challenge is off. (3) Long term, replace marsdb; it has no patched version.
 - Reachable sinks: showProductReviews.ts:36 and trackOrder.ts:18 (with challenge enabled, enabled by default). chat.ts:150 is mitigated: input is converted with Number() before concatenation.
 
@@ -65,10 +67,10 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 - Verdict: True positive. The configuration is insecure as written.
 - Context: Part of Juice Shop's intentionally vulnerable "Misplaced IaC Files" and "Vulnerable Infrastructure" challenges, which are not deployed by default. Nothing in the actual website runs the Terraform. In a real deployment, this would expose all HTTP traffic to interception.
 - Evidence:
-  + 'aws_lb_listener "http"' (line 160): listens on port 80 with 'protocol = "HTTP"' and default_action 'type = "forward"', so plaintext traffic is passed to the app instead of redirected.
-  + 'aws_lb "juice_shop"' (line 124): 'internal = false', internet-facing.
-  + Security group ingress (line 72): port 80 open to 0.0.0.0/0 (any IPv4 address).
-  + 'aws_lb_listener "https"' (line 187) already uses 'ELBSecurityPolicy-TLS13-1-2-2021-06', so the TLS version in Semgrep's message is not the issue. The issue is that port 80 never sends users to it.
+   - 'aws_lb_listener "http"' (line 160): listens on port 80 with 'protocol = "HTTP"' and default_action 'type = "forward"', so plaintext traffic is passed to the app instead of redirected.
+   - 'aws_lb "juice_shop"' (line 124): 'internal = false', internet-facing.
+   - Security group ingress (line 72): port 80 open to 0.0.0.0/0 (any IPv4 address).
+   - 'aws_lb_listener "https"' (line 187) already uses 'ELBSecurityPolicy-TLS13-1-2-2021-06', so the TLS version in Semgrep's message is not the issue. The issue is that port 80 never sends users to it.
 - Deployment: Terraform file is never called and the live website is not verifiable. In a real environment I would confirm with curl -I (expect 301) and aws elbv2 describe-listeners
 - Impact: A malicious actor on the network path (public wifi, ISP) could read or modify data sent via HTTP, performing a man-in-the-middle attack. They could steal login credentials, session tokens, personal data in requests. Current real world risk is low as this terraform file is not deployed, but someone could deploy this later as infrastructure code gets copied and reused.
 - Remediation: For best practice we should change the default action type to "redirect"  and redirect to port 443, HTTPS and status_code="HTTP_301" per the lb_listener terraform documentation. Lower urgency due to not being an actively exploitable vulnerability.
@@ -87,12 +89,22 @@ routes/trackOrder.ts:18:   db.ordersCollection.find({ $where: `this.orderId === 
 
 ## What I learned
 - Where the scanners overlapped or disagreed
-  + Each scanner looks at a different layer, so they complemented more than they overlaped. Ex: Trivy flagged marsdb, but didn't check if Juice Shop used the exploitable part. Semgrep did not catch the dangerous code, so it still had to be researched. Each scanner used it's own severity scale: Trivy: Critical, Semgrep: Error, gitleaks: Warning. You can't sort 314 alerts across three tools by severity and trust the order.
+   - Each scanner looks at a different layer, so they complemented more than they overlaped. Ex: Trivy flagged marsdb, but didn't check if Juice Shop used the exploitable part. Semgrep did not catch the dangerous code, so it still had to be researched. Each scanner used it's own severity scale: Trivy: Critical, Semgrep: Error, gitleaks: Warning. You can't sort 314 alerts across three tools by severity and trust the order.
 - Most common causes of false positives
-  + Most noice came from gitleaks "generic-api-key", producing most alerts, mostly from test data, translations and encrypted CI values.
+   - Most noice came from gitleaks "generic-api-key", producing most alerts, mostly from test data, translations and encrypted CI values.
 - What I'd tune in the pipeline next (rule exclusions, severity thresholds, failing the build on High)
-  + Tune gitleaks with an allowlist, fail the build on new High/Critical findings only, and check whether a Semgrep rule for $where concatenation would catch the gap Trivy exposed.
+   - Tune gitleaks with an allowlist, fail the build on new High/Critical findings only, and check whether a Semgrep rule for $where concatenation would catch the gap Trivy exposed.
 - What I did tune in the pipeline
-  + Measure before excluding anything: my guess that translation files were noisy was wrong (0 alerts), while test/ held 76% of secret alerts.
-  + A custom .semgrepignore replaces Semgrep's defaults, so my first tuning change added two alerts until I re-excluded test/.
-  + Trivy's 69 alerts can't be reduced by excluding folders; they're real packages. Grouping them by package is a ticketing problem (Stage 2).
+   - Measure before excluding anything: my guess that translation files were noisy was wrong (0 alerts), while test/ held 76% of secret alerts.
+   - A custom .semgrepignore replaces Semgrep's defaults, so my first tuning change added two alerts until I re-excluded test/.
+   - Trivy's 69 alerts can't be reduced by excluding folders; they're real packages. Grouping them by package is a ticketing problem (Stage 2).
+
+## What I learned (Updated)
+- **The scanners complemented each other more than they overlapped.** Trivy found a vulnerable dependency (marsdb), Semgrep found dangerous code (`eval` on user input), and gitleaks found secret-like values in git history. No single tool would have found all three.
+- **Scanners flag patterns; people confirm impact.** Trivy rated marsdb critical, but only tracing the code showed which of three `$where` calls were exploitable (2 of 3; `chat.ts` was protected by `Number()`).
+- **Severity labels don't compare across tools.** Each scanner uses its own scale, so prioritization needs a common standard (reachability + impact), not the raw labels.
+- **Config findings need different questions than code findings.** For Terraform, the question isn't "where does input come from?" but "who can reach this, and is it actually deployed?" (F-04).
+- **Manual review still finds things.** The hardcoded private key (F-05) turned up while reading the code for F-04.
+- **Age isn't evidence either way.** An old secret can still be live, and a long-unrotated one isn't proof it's fake. What matters is whether it grants access to a real system.
+- **Measure before tuning, and re-measure after.** My guess that translation files were noisy was wrong (0 alerts), while `test/` held 76% of secret alerts. A custom `.semgrepignore` replaced Semgrep's defaults and briefly *added* alerts, which only the "after" count revealed.
+- **Some noise reduction hides real risk.** Trivy's `--ignore-unfixed` would have suppressed marsdb, a critical vulnerability with no patch.

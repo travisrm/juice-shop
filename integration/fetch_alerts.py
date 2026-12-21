@@ -1,21 +1,28 @@
 """
-Read the token from the GITHUB_TOKEN environment variable. If it's missing, exit with a clear error message.
-Call GET https://api.github.com/repos/travisrm/juice-shop/code-scanning/alerts with state=open and per_page=100, using the same two headers as above.
-Handle pagination. You have 149 alerts, and GitHub returns at most 100 per request, so you need to keep requesting pages until there are no more.
-Print the total count, then one line per alert: #number  tool  severity  path:line."""
-
+Description: Python script that pulls GitHub code scanning alerts, normalizes them, and creates de-duplicated ServiceNow tickets
+Author: Travis Myers
+"""
+# import libraries
 import requests
 import os
 import sys
 import re
 import hashlib
+from dotenv import load_dotenv
+load_dotenv()
 
+"""
+Read the token from the GITHUB_TOKEN environment variable. If it's missing, exit with a clear error message.
+Call GET https://api.github.com/repos/travisrm/juice-shop/code-scanning/alerts with state=open and per_page=100, using the same two headers as above.
+Handle pagination. You have 149 alerts, and GitHub returns at most 100 per request, so you need to keep requesting pages until there are no more.
+Print the total count, then one line per alert: #number  tool  severity  path:line.
+"""
 # Create token variable from PS env
-token = os.environ.get("GITHUB_TOKEN")
+token = os.environ.get("GH_TOKEN")
 
 # If token is invalid, exit with error message
 if not token:
-    sys.exit("Error: GITHUB_TOKEN is not set. In PowerShell, run: $env:GITHUB_TOKEN = \"your-token\"")
+    sys.exit("Error: GITHUB_TOKEN is not set. In PowerShell, run: $env:GH_TOKEN = \"your-token\"")
 
 # Create header and url variables
 headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
@@ -23,43 +30,20 @@ url = "https://api.github.com/repos/travisrm/juice-shop/code-scanning/alerts"
 
 # Create param and response variables
 params = {"state": "open", "per_page": 100}
-# response = requests.get(url, params=params, headers=headers)
-
-# If response is invalid, close with error message
-# response.raise_for_status()
-
-# Create alerts list for json to test
-# alerts = response.json()
-# print(len(alerts))
 
 # Create all_alerts list for all alerts
 # Loop through all pages to get all alerts
 all_alerts = []
 while url:
     response = requests.get(url, params=params, headers=headers)
-    response.raise_for_status()
+    response.raise_for_status()    # checks for response from GitHub
     page = response.json()
-    all_alerts.extend(page)
+    all_alerts.extend(page) # add each alert individually to all_alerts
     params = None
     if "next" in response.links:
         url = response.links["next"]["url"]
     else:
         url = None
-    
-# print(len(all_alerts))
-# print(all_alerts[0]["number"])
-
-'''
-test code
-
-for alert in all_alerts:
-    num = alert["number"]
-    tool = alert["tool"]["name"]
-    severity = alert["rule"].get("security_severity_level") or alert["rule"]["severity"]
-    file_path = alert["most_recent_instance"]["location"]["path"]
-    line = alert["most_recent_instance"]["location"]["start_line"]
-    print(f"#{num} {tool} {severity} {file_path}:{line}")
-'''
 
 def package_name(finding):
     # Pulls name from message in alert for Trivy
@@ -81,12 +65,11 @@ def normalize(alert):
     pkg = package_name(message)
     return {"number":num, "tool":tool, "package":pkg, "rule_id":rule_id, "severity":severity, "file_path":file_path, "line":line, "url":url}
 
-# List of all alerts
+# List of all flattened alerts
 findings = [normalize(alert) for alert in all_alerts]
 
-#print(findings[:2])
-# Create grouping dictionary and group related findings
 groups = {}
+# Create grouping dictionary and group related findings. Tivy grouped on package, semgrep grouped on rule id and file path, gitleaks grouped on rule id, file path, and line.
 def group_key(finding):
     if finding["tool"] == "Trivy":
         return ("Trivy", finding["package"])
@@ -102,15 +85,7 @@ for finding in findings:
     key = group_key(finding)
     groups.setdefault(key, []).append(finding)
 
-"""# Testing/Debugging
-print("findings:", len(findings))
-print("groups:", len(groups))
-print("findings in groups:", sum(len(v) for v in groups.values()))
-
-for key, items in list(groups.items())[:1]:
-    print(items, key)"""
-
-# Lower index = worse. Covers GitHub's security levels and the tools' own labels.
+# Lower index = worse. List based on GitHub's security levels and the tools' own labels.
 SEVERITY_ORDER = ["critical", "high", "error", "medium", "warning", "low", "note"]
 
 def worst_severity(items):
@@ -129,7 +104,7 @@ def to_urgency(severity):
     return "3"
 
 def build_ticket(key, items):
-    # builds ticket variables for one group of findings for service now integration
+    # builds ticket variables and returns one dictionary group of findings for service now integration
     tool = key[0]
     count = len(items)
     noun = "finding" if count == 1 else "findings"
@@ -148,7 +123,7 @@ def build_ticket(key, items):
     severity = worst_severity(items)
     urgency = to_urgency(severity)
 
-    # Stable, fixed-length ID for de-duplication (ServiceNow limits the field's length)
+    # Stable, fixed-length ID for de-duplication (ServiceNow limits the field's length).
     readable_key = ":".join(str(part) for part in key)
     correlation_id = "appsec-" + hashlib.sha256(readable_key.encode()).hexdigest()[:40]
 
@@ -176,18 +151,20 @@ def ticket_exists(correlation_id):
     return len(r.json()["result"]) > 0
 
 def create_ticket(ticket):
+    # Creates ticket in ServiceNow and checks for success
     r = requests.post(SN_URL, auth=SN_AUTH, headers=SN_HEADERS, json=ticket)
     r.raise_for_status()
     return r.json()["result"]["number"]
 
+# Main
 created = skipped = 0
-for key, items in list(groups.items()):     # test with 2 first; remove [:2] when it works
-    ticket = build_ticket(key, items)
-    if ticket_exists(ticket["correlation_id"]):
-        skipped += 1
+for key, items in list(groups.items()):    # groups = grouping dictionary(line 69)
+    ticket = build_ticket(key, items)    # builds individual ticket
+    if ticket_exists(ticket["correlation_id"]):    # checks if tickets exists already by hashed correlation id
+        skipped += 1   # skips if exists
         continue
-    number = create_ticket(ticket)
-    created += 1
-    print(f"{number}  {ticket['short_description']}")
+    number = create_ticket(ticket)    # creates ticket on ServiceNow
+    created += 1    # keeps count of created
+    print(f"{number}  {ticket['short_description']}")  # prints number and short description of ticket
 
-print(f"Created {created}, skipped {skipped} already open")
+print(f"Created {created}, skipped {skipped} already open") # prints number of tickets created and number of tickets not created to prevent duplication

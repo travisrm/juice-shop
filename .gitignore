@@ -73,3 +73,6 @@ config/*.yml
 cypress/screenshots/
 
 .venv/
+
+.env
+integration/scratch.py
